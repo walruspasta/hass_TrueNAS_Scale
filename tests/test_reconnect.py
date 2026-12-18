@@ -122,3 +122,18 @@ async def test_reconnect_replaces_old_listener():
     assert client._listen_task is not old_task
     assert client._ws is not old_ws
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_to_silent_peer_times_out_and_releases_lock():
+    async def hang(*a, **k):
+        await asyncio.sleep(3600)
+
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=hang)
+    client = TrueNASScaleClient("nas", "key", session=session)
+    client.CONNECT_TIMEOUT = 0.05
+
+    with pytest.raises(TrueNASConnectionError):
+        await asyncio.wait_for(client.connect(), timeout=2.0)
+    assert not client._connect_lock.locked()
