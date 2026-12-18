@@ -46,6 +46,10 @@ class TrueNASScaleClient:
     # Reconnect backoff after a failed connect(): 5 s doubling up to 5 min.
     RECONNECT_DELAY_MIN = 5.0
     RECONNECT_DELAY_MAX = 300.0
+    # Hard limit for opening the socket. aiohttp's ws_connect(timeout=...) only
+    # bounds the close handshake, so without this a silent peer (e.g. a proxy
+    # VM mid-boot) can hold the connect lock for the session's 5-minute default.
+    CONNECT_TIMEOUT = 10.0
 
     def __init__(
         self,
@@ -174,13 +178,14 @@ class TrueNASScaleClient:
             self.path = p
             _LOGGER.debug("Attempting WebSocket connection to %s", self.ws_url)
             try:
-                self._ws = await self._session.ws_connect(
-                    self.ws_url,
-                    ssl=ssl_context if self.use_ssl else False,
-                    autoping=True,
-                    heartbeat=30.0,
-                    timeout=5.0,
-                )
+                async with asyncio.timeout(self.CONNECT_TIMEOUT):
+                    self._ws = await self._session.ws_connect(
+                        self.ws_url,
+                        ssl=ssl_context if self.use_ssl else False,
+                        autoping=True,
+                        heartbeat=30.0,
+                        timeout=5.0,
+                    )
                 self._connected = True
                 self._listen_task = asyncio.create_task(self._listen_loop(self._ws))
 
@@ -199,9 +204,18 @@ class TrueNASScaleClient:
                 )
                 await self._teardown_connection()
                 last_err = err
+                if isinstance(err, TimeoutError):
+                    # Host not answering: other paths on it won't either.
+                    _LOGGER.debug("Timed out connecting to %s; skipping other paths", self.ws_url)
+                    break
                 _LOGGER.debug("Failed connecting to %s: %s", self.ws_url, err)
 
-        raise TrueNASConnectionError(f"Could not connect to TrueNAS Scale on any path: {last_err}") from last_err
+        reason = (
+            f"no response within {self.CONNECT_TIMEOUT:.0f}s"
+            if isinstance(last_err, TimeoutError)
+            else str(last_err)
+        )
+        raise TrueNASConnectionError(f"Could not connect to TrueNAS Scale on any path: {reason}") from last_err
 
     async def close(self) -> None:
         """Close WebSocket connection."""
@@ -274,7 +288,7 @@ class TrueNASScaleClient:
         # Subscribe to real-time events upon successful login
         for sub_topic in ("reporting.realtime", "reporting.realtime:{}", 'reporting.realtime:{"interval": 2}'):
             try:
-                await self.call("core.subscribe", [sub_topic])
+                await self.call("core.subscribe", [sub_topic], timeout=5.0)
                 _LOGGER.info("Subscribed to %s", sub_topic)
             except Exception as err:
                 _LOGGER.debug("Could not subscribe to %s: %s", sub_topic, err)
