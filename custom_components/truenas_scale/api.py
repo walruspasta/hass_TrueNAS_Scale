@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import ssl
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -40,6 +41,28 @@ class TrueNASConnectionError(TrueNASAPIError):
     """Connection error."""
 
 
+def _is_connection_loss(err: BaseException) -> bool:
+    """True if err (or what it wraps) means the socket went away."""
+    return isinstance(err, TrueNASConnectionError) or isinstance(
+        err.__cause__, TrueNASConnectionError
+    )
+
+
+def _looks_like_auth_rejection(err: BaseException) -> bool:
+    """True if the server's error text indicates a rejected credential.
+
+    Method names are stripped first: every wrapped error mentions
+    'auth.login_ex', which previously made any failure (including a dropped
+    connection) look like an authentication error.
+    """
+    text = re.sub(r"method '[^']*'", "method", str(err)).lower()
+    return (
+        ("invalid key" in text or "auth" in text or "denied" in text)
+        and "-32602" not in text
+        and "-32600" not in text
+    )
+
+
 class TrueNASScaleClient:
     """Async WebSocket client for TrueNAS Scale 25.10 / 26 JSON-RPC 2.0 API."""
 
@@ -70,6 +93,7 @@ class TrueNASScaleClient:
         self.use_ssl = use_ssl
         self.verify_ssl = verify_ssl
         self.path = path
+        self._configured_path = path
         self._session = session
         self._own_session = False
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -88,12 +112,16 @@ class TrueNASScaleClient:
         """Return True if currently connected to the TrueNAS WebSocket API."""
         return self._connected
 
+    def _url_for(self, path: str) -> str:
+        """Construct the WebSocket URL for a given endpoint path."""
+        protocol = "wss" if self.use_ssl else "ws"
+        endpoint_path = path if path.startswith("/") else f"/{path}"
+        return f"{protocol}://{self.host}:{self.port}{endpoint_path}"
+
     @property
     def ws_url(self) -> str:
-        """Construct WebSocket URL."""
-        protocol = "wss" if self.use_ssl else "ws"
-        endpoint_path = self.path if self.path.startswith("/") else f"/{self.path}"
-        return f"{protocol}://{self.host}:{self.port}{endpoint_path}"
+        """Construct WebSocket URL for the current path."""
+        return self._url_for(self.path)
 
     async def connect(self) -> bool:
         """Connect to TrueNAS WebSocket endpoint and authenticate.
@@ -167,7 +195,9 @@ class TrueNASScaleClient:
             ssl_context = await loop.run_in_executor(None, _create_ssl_context)
 
         # Candidate WebSocket paths to attempt
-        candidate_paths = [self.path, "/api/current", "/api/v2.0", "/websocket"]
+        # Always start from the configured path; a failed attempt must not
+        # leave a fallback path (e.g. legacy /websocket) as the new default.
+        candidate_paths = [self._configured_path, "/api/current", "/api/v2.0", "/websocket"]
         unique_paths = []
         for p in candidate_paths:
             if p not in unique_paths:
@@ -175,28 +205,29 @@ class TrueNASScaleClient:
 
         last_err = None
         for p in unique_paths:
-            self.path = p
-            _LOGGER.debug("Attempting WebSocket connection to %s", self.ws_url)
+            url = self._url_for(p)
+            _LOGGER.debug("Attempting WebSocket connection to %s", url)
             try:
                 async with asyncio.timeout(self.CONNECT_TIMEOUT):
                     self._ws = await self._session.ws_connect(
-                        self.ws_url,
+                        url,
                         ssl=ssl_context if self.use_ssl else False,
                         autoping=True,
                         heartbeat=30.0,
                         timeout=5.0,
                     )
+                self.path = p
                 self._connected = True
                 self._listen_task = asyncio.create_task(self._listen_loop(self._ws))
 
                 # Perform login
                 await self.login()
-                _LOGGER.info("Connected and authenticated to TrueNAS Scale at %s", self.ws_url)
+                _LOGGER.info("Connected and authenticated to TrueNAS Scale at %s", url)
                 return True
             except TrueNASAuthError as err:
                 await self._teardown_connection()
                 self._fail_pending_requests(TrueNASConnectionError("Authentication failed"))
-                _LOGGER.warning("Authentication failed on %s: %s", self.ws_url, err)
+                _LOGGER.warning("Authentication failed on %s: %s", url, err)
                 raise
             except Exception as err:
                 self._fail_pending_requests(
@@ -206,9 +237,9 @@ class TrueNASScaleClient:
                 last_err = err
                 if isinstance(err, TimeoutError):
                     # Host not answering: other paths on it won't either.
-                    _LOGGER.debug("Timed out connecting to %s; skipping other paths", self.ws_url)
+                    _LOGGER.debug("Timed out connecting to %s; skipping other paths", url)
                     break
-                _LOGGER.debug("Failed connecting to %s: %s", self.ws_url, err)
+                _LOGGER.debug("Failed connecting to %s: %s", url, err)
 
         reason = (
             f"no response within {self.CONNECT_TIMEOUT:.0f}s"
@@ -243,8 +274,9 @@ class TrueNASScaleClient:
             raise
         except Exception as err:
             _LOGGER.debug("auth.login_ex (with username) failed, trying variants: %s", err)
-            err_str = str(err).lower()
-            if ("invalid key" in err_str or "auth" in err_str or "denied" in err_str) and "-32602" not in err_str and "-32600" not in err_str:
+            if _is_connection_loss(err):
+                raise TrueNASConnectionError(f"Connection lost during login: {err}") from err
+            if _looks_like_auth_rejection(err):
                 raise TrueNASAuthError(f"Authentication failed: {err}") from err
 
         if not authenticated:
@@ -264,8 +296,9 @@ class TrueNASScaleClient:
                 raise
             except Exception as err:
                 _LOGGER.debug("auth.login_ex (without username) failed, trying fallback: %s", err)
-                err_str = str(err).lower()
-                if ("invalid key" in err_str or "auth" in err_str or "denied" in err_str) and "-32602" not in err_str and "-32600" not in err_str:
+                if _is_connection_loss(err):
+                    raise TrueNASConnectionError(f"Connection lost during login: {err}") from err
+                if _looks_like_auth_rejection(err):
                     raise TrueNASAuthError(f"Authentication failed: {err}") from err
 
         if not authenticated:
@@ -281,6 +314,8 @@ class TrueNASScaleClient:
                 raise
             except Exception as err:
                 _LOGGER.debug("auth.login_with_api_key failed: %s", err)
+                if _is_connection_loss(err):
+                    raise TrueNASConnectionError(f"Connection lost during login: {err}") from err
 
         if not authenticated:
             raise TrueNASAuthError("Authentication failed with provided API key")
