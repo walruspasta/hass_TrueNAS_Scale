@@ -1,0 +1,124 @@
+"""Regression tests for reconnect storms and the receive() spin loop.
+
+Scenario: the WebSocket drops (e.g. reverse proxy restarts). The coordinator
+then fires ~11 calls in parallel. Previously every call ran its own connect(),
+each spawning a listen task on the shared socket, which made aiohttp raise
+"Concurrent call to receive() is not allowed" in a loop that never yielded or
+exited, flooding the log and exhausting memory.
+"""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import aiohttp
+import pytest
+
+from custom_components.truenas_scale.api import (
+    TrueNASConnectionError,
+    TrueNASScaleClient,
+)
+
+
+def _make_ws():
+    ws = MagicMock()
+    ws.closed = False
+    ws.close = AsyncMock()
+    ws.send_json = AsyncMock()
+    never = asyncio.get_running_loop().create_future()
+
+    async def _receive():
+        return await never
+
+    ws.receive = AsyncMock(side_effect=_receive)
+    return ws
+
+
+@pytest.mark.asyncio
+async def test_parallel_real_calls_while_disconnected_connect_only_once():
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=lambda *a, **k: _make_ws())
+    client = TrueNASScaleClient("nas", "key", session=session)
+    client.login = AsyncMock(return_value=True)
+
+    tasks = [asyncio.create_task(client.call(f"m{i}", timeout=0.05)) for i in range(11)]
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert session.ws_connect.call_count == 1
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_listen_loop_exits_on_receive_runtime_error():
+    client = TrueNASScaleClient("nas", "key")
+    ws = MagicMock()
+    ws.closed = False
+    ws.receive = AsyncMock(
+        side_effect=RuntimeError("Concurrent call to receive() is not allowed")
+    )
+    client._ws = ws
+    client._connected = True
+    pending = asyncio.get_running_loop().create_future()
+    client._pending_requests[1] = pending
+
+    await asyncio.wait_for(client._listen_loop(), timeout=1.0)
+
+    assert ws.receive.call_count == 1
+    assert client.is_connected is False
+    with pytest.raises(TrueNASConnectionError):
+        pending.result()
+
+
+@pytest.mark.asyncio
+async def test_failed_reconnects_back_off():
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=aiohttp.ClientError("down"))
+    client = TrueNASScaleClient("nas", "key", session=session)
+
+    with pytest.raises(TrueNASConnectionError):
+        await client.connect()
+    first = session.ws_connect.call_count  # one attempt per candidate path
+
+    # Immediate retries inside the backoff window must not touch the network.
+    for _ in range(20):
+        with pytest.raises(TrueNASConnectionError):
+            await client.call("system.info")
+    assert session.ws_connect.call_count == first
+
+
+@pytest.mark.asyncio
+async def test_backoff_resets_after_success():
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=aiohttp.ClientError("down"))
+    client = TrueNASScaleClient("nas", "key", session=session)
+    client.login = AsyncMock(return_value=True)
+
+    with pytest.raises(TrueNASConnectionError):
+        await client.connect()
+    client._next_connect_attempt = 0  # backoff window elapsed
+    session.ws_connect = AsyncMock(side_effect=lambda *a, **k: _make_ws())
+    assert await client.connect() is True
+    assert client._reconnect_delay == client.RECONNECT_DELAY_MIN
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_replaces_old_listener():
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=lambda *a, **k: _make_ws())
+    client = TrueNASScaleClient("nas", "key", session=session)
+    client.login = AsyncMock(return_value=True)
+
+    await client.connect()
+    old_task = client._listen_task
+    old_ws = client._ws
+    old_ws.closed = True  # socket dropped
+    client._connected = False
+
+    await client.connect()
+    await asyncio.sleep(0)
+    assert old_task.done()
+    assert client._listen_task is not old_task
+    assert client._ws is not old_ws
+    await client.close()
