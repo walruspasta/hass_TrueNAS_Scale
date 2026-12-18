@@ -137,3 +137,63 @@ async def test_connect_to_silent_peer_times_out_and_releases_lock():
     with pytest.raises(TrueNASConnectionError):
         await asyncio.wait_for(client.connect(), timeout=2.0)
     assert not client._connect_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_during_login_is_not_an_auth_error():
+    from custom_components.truenas_scale.api import TrueNASAPIError, TrueNASAuthError
+
+    client = TrueNASScaleClient("nas", "key")
+
+    async def fake_call(method, params=None, timeout=15.0):
+        try:
+            raise TrueNASConnectionError("WebSocket connection lost")
+        except TrueNASConnectionError as inner:
+            raise TrueNASAPIError(f"Error calling TrueNAS method '{method}': {inner}") from inner
+
+    client.call = AsyncMock(side_effect=fake_call)
+    with pytest.raises(TrueNASConnectionError):
+        await client.login()
+    with pytest.raises(TrueNASConnectionError):
+        try:
+            await client.login()
+        except TrueNASAuthError:  # must not be classified as bad credentials
+            pytest.fail("connection loss reported as auth failure")
+
+
+@pytest.mark.asyncio
+async def test_login_timeout_mentioning_auth_method_is_not_an_auth_error():
+    from custom_components.truenas_scale.api import TrueNASAPIError, TrueNASAuthError
+
+    client = TrueNASScaleClient("nas", "key")
+    calls = []
+
+    async def fake_call(method, params=None, timeout=15.0):
+        calls.append(method)
+        raise TrueNASAPIError(f"Timeout calling TrueNAS method '{method}'")
+
+    client.call = AsyncMock(side_effect=fake_call)
+    with pytest.raises(TrueNASAuthError) as exc:
+        await client.login()
+    # All three login variants were tried; the final generic failure is fine,
+    # but the first timeout must not have short-circuited as "auth failed".
+    assert calls == ["auth.login_ex", "auth.login_ex", "auth.login_with_api_key"]
+    assert "provided API key" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_failed_attempt_does_not_change_configured_path():
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=aiohttp.ClientError("down"))
+    client = TrueNASScaleClient("nas", "key", session=session)
+
+    with pytest.raises(TrueNASConnectionError):
+        await client.connect()
+    assert client.path == "/api/current"
+
+    client._next_connect_attempt = 0
+    session.ws_connect.reset_mock()
+    with pytest.raises(TrueNASConnectionError):
+        await client.connect()
+    first_url = session.ws_connect.call_args_list[0].args[0]
+    assert first_url.endswith("/api/current")
