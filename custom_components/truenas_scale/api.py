@@ -43,6 +43,10 @@ class TrueNASConnectionError(TrueNASAPIError):
 class TrueNASScaleClient:
     """Async WebSocket client for TrueNAS Scale 25.10 / 26 JSON-RPC 2.0 API."""
 
+    # Reconnect backoff after a failed connect(): 5 s doubling up to 5 min.
+    RECONNECT_DELAY_MIN = 5.0
+    RECONNECT_DELAY_MAX = 300.0
+
     def __init__(
         self,
         host: str,
@@ -71,6 +75,9 @@ class TrueNASScaleClient:
         self._event_callbacks: List[Callable[[Dict[str, Any]], None]] = []
         self._realtime_data: Dict[str, Any] = {}
         self._connected = False
+        self._connect_lock = asyncio.Lock()
+        self._reconnect_delay = self.RECONNECT_DELAY_MIN
+        self._next_connect_attempt = 0.0
 
     @property
     def is_connected(self) -> bool:
@@ -85,7 +92,59 @@ class TrueNASScaleClient:
         return f"{protocol}://{self.host}:{self.port}{endpoint_path}"
 
     async def connect(self) -> bool:
-        """Connect to TrueNAS WebSocket endpoint and authenticate."""
+        """Connect to TrueNAS WebSocket endpoint and authenticate.
+
+        Serialized with a lock so parallel callers share one reconnect, and
+        rate-limited with exponential backoff after failures.
+        """
+        async with self._connect_lock:
+            if self._connected and self._ws is not None and not self._ws.closed:
+                return True
+
+            loop = asyncio.get_running_loop()
+            wait = self._next_connect_attempt - loop.time()
+            if wait > 0:
+                raise TrueNASConnectionError(
+                    f"Reconnect to TrueNAS delayed, next attempt in {wait:.0f}s"
+                )
+
+            await self._teardown_connection()
+            try:
+                result = await self._connect_unlocked()
+            except Exception:
+                self._next_connect_attempt = loop.time() + self._reconnect_delay
+                _LOGGER.warning(
+                    "Connection to TrueNAS at %s failed; retrying in %.0fs",
+                    self.host,
+                    self._reconnect_delay,
+                )
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, self.RECONNECT_DELAY_MAX
+                )
+                raise
+            self._reconnect_delay = self.RECONNECT_DELAY_MIN
+            self._next_connect_attempt = 0.0
+            return result
+
+    async def _teardown_connection(self) -> None:
+        """Stop the current listener and close its socket, waiting for both."""
+        self._connected = False
+        task, self._listen_task = self._listen_task, None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        ws, self._ws = self._ws, None
+        if ws is not None and not ws.closed:
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _connect_unlocked(self) -> bool:
+        """Open the socket and log in. Caller must hold _connect_lock."""
         if self._session is None:
             self._session = aiohttp.ClientSession()
             self._own_session = True
@@ -123,26 +182,22 @@ class TrueNASScaleClient:
                     timeout=5.0,
                 )
                 self._connected = True
-                self._listen_task = asyncio.create_task(self._listen_loop())
+                self._listen_task = asyncio.create_task(self._listen_loop(self._ws))
 
                 # Perform login
                 await self.login()
                 _LOGGER.info("Connected and authenticated to TrueNAS Scale at %s", self.ws_url)
                 return True
             except TrueNASAuthError as err:
-                self._connected = False
-                await self.close()
+                await self._teardown_connection()
+                self._fail_pending_requests(TrueNASConnectionError("Authentication failed"))
                 _LOGGER.warning("Authentication failed on %s: %s", self.ws_url, err)
                 raise
             except Exception as err:
-                self._connected = False
                 self._fail_pending_requests(
                     TrueNASConnectionError(f"Connection failed: {err}")
                 )
-                if self._listen_task and not self._listen_task.done():
-                    self._listen_task.cancel()
-                if self._ws and not self._ws.closed:
-                    await self._ws.close()
+                await self._teardown_connection()
                 last_err = err
                 _LOGGER.debug("Failed connecting to %s: %s", self.ws_url, err)
 
@@ -150,13 +205,8 @@ class TrueNASScaleClient:
 
     async def close(self) -> None:
         """Close WebSocket connection."""
-        self._connected = False
         self._fail_pending_requests(TrueNASConnectionError("Connection closed by client"))
-        if self._listen_task and not self._listen_task.done():
-            self._listen_task.cancel()
-        if self._ws and not self._ws.closed:
-            await self._ws.close()
-        self._ws = None
+        await self._teardown_connection()
         if self._own_session and self._session:
             await self._session.close()
 
@@ -277,23 +327,46 @@ class TrueNASScaleClient:
         """Subscribe to real-time events."""
         return await self.call("core.subscribe", [collection])
 
-    async def _listen_loop(self) -> None:
-        """Background loop reading WebSocket messages."""
-        while self._connected and self._ws and not self._ws.closed:
+    async def _listen_loop(
+        self, ws: Optional[aiohttp.ClientWebSocketResponse] = None
+    ) -> None:
+        """Background loop reading messages from one specific WebSocket.
+
+        Exits when that socket closes, errors, or is replaced; never retries
+        receive() in place, so a broken socket cannot become a hot loop.
+        """
+        if ws is None:
+            ws = self._ws
+        while ws is not None and not ws.closed and self._ws is ws:
             try:
-                msg = await self._ws.receive()
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    data = json.loads(msg.data)
-                    self._handle_message(data)
-                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    _LOGGER.warning("TrueNAS WebSocket connection closed or encountered an error")
-                    self._connected = False
-                    self._fail_pending_requests(TrueNASConnectionError("WebSocket connection lost"))
-                    break
+                msg = await ws.receive()
             except asyncio.CancelledError:
                 break
-            except Exception as err:
-                _LOGGER.error("Error in TrueNAS WebSocket listen loop: %s", err)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("TrueNAS WebSocket receive failed, disconnecting: %s", err)
+                self._mark_lost(ws, "WebSocket receive failed")
+                break
+
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    self._handle_message(json.loads(msg.data))
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.error("Error handling TrueNAS WebSocket message: %s", err)
+            elif msg.type in (
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.ERROR,
+            ):
+                _LOGGER.warning("TrueNAS WebSocket connection closed or encountered an error")
+                self._mark_lost(ws, "WebSocket connection lost")
+                break
+
+    def _mark_lost(self, ws: aiohttp.ClientWebSocketResponse, reason: str) -> None:
+        """Mark the connection down if ws is still the active socket."""
+        if self._ws is ws:
+            self._connected = False
+            self._fail_pending_requests(TrueNASConnectionError(reason))
 
     def _fail_pending_requests(self, exc: Exception) -> None:
         """Reject all pending requests with an exception."""
